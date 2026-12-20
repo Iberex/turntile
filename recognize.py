@@ -15,6 +15,11 @@ z = up. The zero point is on the table, straight under the camera.
 import cv2
 import numpy as np
 
+try:
+    import fast  # compiled versions of the two heavy computations, needs numba
+except ImportError:
+    fast = None
+
 # --- Size of the real blocks ----------------------------------------------------
 UNIT_MM = 36.5       # side of one small Tetris square
 THICK_MM = 32.0      # thickness of the wood
@@ -212,6 +217,10 @@ class Pixels:
         return int(cv2.erode(image, np.ones((3, 3), np.uint8), borderValue=0).sum()) * self.weight
     def mismatch(self, seen):
         """How badly computed depth images fit, in real pixels. One number per row."""
+        if fast:
+            return fast.mismatch(seen, self.cover, self.measured, self.depth, self.wrong,
+                                 self.close, self.empty_cost, self.weight,
+                                 np.float32(DEPTH_SCALE_MM))
         cost = (seen < 9000).astype(np.float32) @ self.cover + self.empty_cost
         part = seen[:, self.measured]
         wrong = np.abs(part - self.depth[self.measured])
@@ -227,6 +236,9 @@ class Pixels:
 def render(pixels, pose, places):
     """Depth of one pose at many places (x, y, degrees): array places x pixels."""
     places = np.asarray(places, np.float32)
+    if fast:
+        rx, ry, rz = np.ascontiguousarray(pixels.rays.T)
+        return fast.render(rx, ry, rz, pose.boxes, places, np.float32(pixels.camera_height))
     turn = np.radians(places[:, 2:3])
     c, s = np.cos(turn), np.sin(turn)
     rx, ry, rz = pixels.rays.T
