@@ -306,13 +306,12 @@ def find_blocks(depth, overexposed, table, lens):
 
 
 # --- Drawing -------------------------------------------------------------------
-def colorize(values, low, high):
+def colorize(values, low, high, scale=WINDOW_SCALE):
     """Turn a mm image into a color image. Pixels at 0 (no data) stay black."""
     scaled = np.clip((values - low) / (high - low) * 255, 0, 255).astype(np.uint8)
     image = cv2.applyColorMap(scaled, cv2.COLORMAP_TURBO)
     image[values <= 0] = 0
-    return cv2.resize(image, None, fx=WINDOW_SCALE, fy=WINDOW_SCALE,
-                      interpolation=cv2.INTER_NEAREST)
+    return cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST)
 
 
 def put_text(image, text, x, y, color=(255, 255, 255), size=0.5):

@@ -12,8 +12,6 @@ Table coordinates in mm: x = right in the camera image, y = away from the camera
 z = up. The zero point is on the table, straight under the camera.
 """
 
-from concurrent.futures import ThreadPoolExecutor
-
 import cv2
 import numpy as np
 
@@ -34,7 +32,11 @@ SHAPES = {           # the squares (column, row) of every block
 TURN_FLAT = {"I": 180, "O": 90, "T": 360, "L": 360, "J": 360, "S": 180, "Z": 180}
 
 MIN_HEIGHT_MM = 12   # lower than this is table
-MAX_BLOCKS = 4
+MAX_BLOCKS = 4       # in one group of touching blocks
+MAX_GROUPS = 5       # separate things on the table that we look at
+MIN_PIXELS = 80      # a block with fewer visible pixels is not reliable
+MIN_GAIN = 220       # a block must explain at least this many pixels
+DEPTH_SCALE_MM = 20  # a depth error this big counts as completely wrong
 MAX_ERROR = 0.28     # a worse match than this is not a Tetris block
 
 
@@ -118,159 +120,229 @@ def all_poses(shapes="IOTLJSZ"):
 class View:
     """The pixels of one camera image that we compare with."""
 
-    def __init__(self, depth, overexposed, table, lens, step):
+    def __init__(self, depth, overexposed, table, lens):
         up = np.asarray(table.normal, float)
         forward = np.array([0, 0, 1.0]) - up * up[2]
         forward /= np.linalg.norm(forward)
         right = np.cross(forward, up)
         if right[0] < 0:
             right = -right
-        self.axes = np.column_stack([right, forward, up])
+        self.axes = np.column_stack([right, forward, up]).astype(np.float32)
         self.camera_height = float(table.distance)
+        self.lens = lens
 
         height = table.slope * depth + table.distance - table.error
         known = (depth > 0) & lens.usable
         block = table.heights(depth) > 0
-        bright = overexposed & ~table.overexposed & lens.usable
-        # Small loose specks are noise: they say nothing either.
-        count, parts, stats, _ = cv2.connectedComponentsWithStats((block | bright).astype(np.uint8))
-        speck = (stats[:, cv2.CC_STAT_AREA] < 80)[parts]
-        block, bright, known = block & ~speck, bright & ~speck, known & ~speck
+        self.bright = overexposed & ~table.overexposed & lens.usable
+        self.block = block | self.bright
+        self.depth = np.where(known, depth, 0).astype(np.float32)
         # Pixels that were something else than table during calibration (cables)
         # and pixels without depth say nothing.
-        ground = known & table.is_table & (height < MIN_HEIGHT_MM)
-        self.block_image = block | bright
+        self.ground = known & table.is_table & (height < MIN_HEIGHT_MM) & ~self.bright
 
-        pick = np.zeros(depth.shape, bool)
-        pick[::step, ::step] = True
-        pick &= lens.usable
-        rays = (lens.rays[pick] @ self.axes).astype(np.float32)
-        self.rays = rays
-        self.depth = np.where(block & known, depth, 0)[pick].astype(np.float32)
-        self.is_block = (block | bright)[pick]
-        self.is_ground = (ground & ~bright)[pick]
-        self.bright = bright[pick]
-        self.area = float(self.is_block.sum())
+    def groups(self):
+        """Split the image into separate things on the table, biggest first."""
+        count, parts, stats, _ = cv2.connectedComponentsWithStats(self.block.astype(np.uint8))
+        order = np.argsort(-stats[1:, cv2.CC_STAT_AREA]) + 1
+        for k in order[:MAX_GROUPS]:
+            if stats[k, cv2.CC_STAT_AREA] >= MIN_GAIN:
+                yield Group(self, parts == k, stats[k])
 
-    def crop(self, keep):
-        new = object.__new__(View)
+
+class Group:
+    """One thing on the table. Other things in the image are ignored."""
+
+    def __init__(self, view, mine, stats):
+        x, y, w, h, self.area = [int(v) for v in stats]
+        edge = 14
+        self.box = (slice(max(0, y - edge), y + h + edge), slice(max(0, x - edge), x + w + edge))
+        self.view, self.mine = view, mine
+
+    def pixels(self, wanted):
+        """Every n-th pixel, so that about 'wanted' pixels are on the block."""
+        step = max(2, round(np.sqrt(self.area / wanted)))
+        cut = (self.box[0], self.box[1])
+        pick = np.zeros(self.mine[cut].shape, bool)
+        pick[step // 2::step, step // 2::step] = True
+        pick &= self.view.lens.usable[cut]
+        return Pixels(self.view, cut, pick, self.mine[cut], step)
+
+
+class Pixels:
+    """A selection of pixels, with what it costs to see a block there or not."""
+
+    def __init__(self, view, cut, pick, mine, step):
+        self.weight = step * step  # how many real pixels one of ours stands for
+        self.grid = pick[step // 2::step, step // 2::step]
+        self.camera_height = view.camera_height
+        self.rays = (view.lens.rays[cut][pick] @ view.axes).astype(np.float32)
+        self.is_block = mine[pick]
+        self.near = self.is_block & view.bright[cut][pick]  # overexposed = close by
+        ground = view.ground[cut][pick] & ~self.is_block
+        self.depth = np.where(self.is_block | ground, view.depth[cut][pick], 0)
+        self.empty_cost = float(self.is_block.sum())
+        # Extra cost of seeing a block at this pixel, compared with seeing nothing.
+        # Where we know the depth, the difference in depth is added to this. So the
+        # lowest edge of a block, which looks almost like table, costs almost nothing.
+        self.cover = np.where(self.is_block, -1.0, np.where(ground, 0.0, 0.15)).astype(np.float32)
+        self.wrong = np.where(self.is_block, 0.8, 1.0).astype(np.float32) / DEPTH_SCALE_MM
+        self.prepare()
+
+    def prepare(self):
+        self.measured = np.flatnonzero(self.depth > 0)
+        self.close = np.flatnonzero(self.near)
+
+    def around(self, pose, place, margin):
+        """Only the pixels that this block can reach when it moves a little."""
+        bigger = object.__new__(Pose)
+        bigger.boxes = pose.boxes + np.array([-margin, margin] * 3, np.float32)
+        keep = render(self, bigger, [place])[0] < 9000
+        new = object.__new__(Pixels)
         new.__dict__.update(self.__dict__)
-        for name in ("rays", "depth", "is_block", "is_ground", "bright"):
+        for name in ("rays", "is_block", "near", "depth", "cover", "wrong"):
             setattr(new, name, getattr(self, name)[keep])
-        return new
+        new.prepare()
+        return new, keep
+
+    def solid(self, pixels):
+        """How many real pixels of these are in a solid patch, not a thin edge."""
+        image = np.zeros(self.grid.shape, np.uint8)
+        image[self.grid] = pixels
+        return int(cv2.erode(image, np.ones((3, 3), np.uint8), borderValue=0).sum()) * self.weight
+    def mismatch(self, seen):
+        """How badly computed depth images fit, in real pixels. One number per row."""
+        cost = (seen < 9000).astype(np.float32) @ self.cover + self.empty_cost
+        part = seen[:, self.measured]
+        wrong = np.abs(part - self.depth[self.measured])
+        np.minimum(wrong, DEPTH_SCALE_MM, out=wrong)
+        wrong[part > 9000] = 0
+        cost += wrong @ self.wrong[self.measured]
+        if len(self.close):
+            part = seen[:, self.close]
+            cost += ((part > 230) & (part < 9000)).sum(axis=1) * 0.5
+        return cost * self.weight
 
 
-def render(view, pose, places):
+def render(pixels, pose, places):
     """Depth of one pose at many places (x, y, degrees): array places x pixels."""
     places = np.asarray(places, np.float32)
     turn = np.radians(places[:, 2:3])
     c, s = np.cos(turn), np.sin(turn)
-    rx, ry, rz = view.rays.T
+    rx, ry, rz = pixels.rays.T
     # Turn the rays instead of the block: then every box is straight.
-    inv_x = 1 / safe(c * rx + s * ry)
-    inv_y = 1 / safe(-s * rx + c * ry)
-    inv_z = 1 / safe(rz)[None]
+    tiny = np.float32(1e-7)  # never divide by zero
+    inv_x = 1 / (c * rx + s * ry + tiny)
+    inv_y = 1 / (c * ry - s * rx + tiny)
+    inv_z = 1 / (rz + tiny)
     x = -(c * places[:, :1] + s * places[:, 1:2])
-    y = -(-s * places[:, :1] + c * places[:, 1:2])
-    z = view.camera_height
-    result = np.full(inv_x.shape, 9999, np.float32)
+    y = s * places[:, :1] - c * places[:, 1:2]
+    z = pixels.camera_height
+    result = None
     for x0, x1, y0, y1, z0, z1 in pose.boxes:
-        near = np.zeros_like(result)
-        far = np.full_like(result, 9999)
-        for low, high, start, inverse in ((x0, x1, x, inv_x), (y0, y1, y, inv_y),
-                                          (z0, z1, z, inv_z)):
-            a, b = (low - start) * inverse, (high - start) * inverse
-            near = np.maximum(near, np.minimum(a, b))
-            far = np.minimum(far, np.maximum(a, b))
-        hit = (near < far) & (near > 1)
-        result = np.where(hit & (near < result), near, result)
+        a, b = (z0 - z) * inv_z, (z1 - z) * inv_z
+        near, far = np.maximum(np.minimum(a, b), 1), np.maximum(a, b)
+        for low, high, start, inverse in ((x0, x1, x, inv_x), (y0, y1, y, inv_y)):
+            # Middle of the box -+ half its size: cheaper than sorting both sides.
+            middle = ((low + high) / 2 - start) * inverse
+            half = np.abs(inverse) * ((high - low) / 2)
+            near = np.maximum(near, middle - half)
+            far = np.minimum(far, np.add(middle, half, out=middle))
+        near[near >= far] = 9999
+        result = near if result is None else np.minimum(result, near, out=result)
     return result
 
-
-def safe(values):
-    return np.where(np.abs(values) < 1e-6, 1e-6, values).astype(np.float32)
-
-
-def mismatch(view, seen):
-    """How badly the computed depth images fit. 0 = perfect. One number per row."""
-    covered = seen < 9000
-    cost = (covered & view.is_ground) * 1.0          # block where we see table
-    cost += (~covered & view.is_block) * 1.0         # nothing where we see a block
-    cost += (covered & ~view.is_ground & ~view.is_block) * 0.15
-    wrong = np.minimum(np.abs(seen - view.depth), 30) / 30
-    cost += (covered & (view.depth > 0)) * wrong * 0.8
-    cost += (covered & view.bright & (seen > 230)) * 0.5  # overexposed = close by
-    return cost.sum(axis=1)
 
 
 class Recognizer:
     def __init__(self, lens, shapes="IOTLJSZ"):
         self.lens = lens
         self.poses = all_poses(shapes)
-        self.last = []  # what we found last time
-        self.pool = ThreadPoolExecutor(4)  # the N5095 has 4 cores
+        self.last = []      # what we found last time
+        self.rejected = []  # things that are not blocks, such as cables
+        self.leftover = 0   # pixels that no block could explain last time
 
     def find(self, depth, overexposed, table):
         """Return a list of blocks: dicts with shape, pose, x, y, angle, error."""
-        coarse = View(depth, overexposed, table, self.lens, 8)
-        medium = View(depth, overexposed, table, self.lens, 5)
-        fine = View(depth, overexposed, table, self.lens, 3)
-        if fine.area < 25:
-            return []
-        # Only look at the pixels around the blocks.
-        coarse, medium, fine = [self.nearby(view) for view in (coarse, medium, fine)]
+        view = View(depth, overexposed, table, self.lens)
+        blocks, result, rejected, leftover = [], [], [], 0
+        for group in view.groups():
+            if any((group.mine & old).sum() > 0.9 * (group.mine | old).sum() for old in self.rejected):
+                rejected.append(group.mine)
+                continue  # looks the same as last time: still not a block
+            fine = group.pixels(700)
+            found = self.follow(fine) or self.search(group, fine)
+            answers = self.report(fine, found)
+            known = [block for block, answer in zip(found, answers) if answer["known"]]
+            if known:
+                leftover = max(leftover, self.unexplained(fine, known))
+            if not any(answer["known"] for answer in answers):
+                rejected.append(group.mine)
+            for block, answer in zip(found, answers):
+                # A block behind another one can be split in two groups: keep one.
+                double = any(b["shape"] == answer["shape"]
+                             and np.hypot(b["x"] - answer["x"], b["y"] - answer["y"]) < 25
+                             for b in result)
+                if not double:
+                    blocks.append(block)
+                    result.append(answer)
+        self.last = [block for block, answer in zip(blocks, result) if answer["known"]]
+        self.rejected, self.leftover = rejected, leftover
+        return result
 
-        # Quick check first: are it still the same blocks, maybe moved a little?
-        if self.last:
-            blocks, cost = self.polish(fine, self.last)
-            found = self.report(fine, blocks)
-            extra = fine.is_block & (self.draw(fine, blocks)[0] > 9000)  # something new?
-            if cost < 0.15 * fine.area and extra.sum() < 25 and len(found) == len(blocks) and all(b["error"] < 0.1 for b in found):
-                self.last = blocks
-                return found
+    def follow(self, fine):
+        """Quick check: are they still the same blocks, maybe moved a little?"""
+        blocks = []
+        for block in self.last:
+            covered = self.draw(fine, [block])[0] < 9000
+            if covered.sum() > 8 and fine.is_block[covered].mean() > 0.5:
+                blocks.append(block)
+        if not blocks:
+            return None
+        blocks, cost = self.polish(fine, blocks, spread=(5, 5, 5))
+        extra = self.unexplained(fine, blocks) - self.leftover
+        good = extra < MIN_PIXELS and cost < 0.2 * fine.empty_cost * fine.weight + self.leftover * 2
+        return blocks if good and all(b["error"] < 0.18 for b in self.report(fine, blocks)) else None
 
-        # Build the scene block by block; keep a few alternatives on the way.
-        scenes = [([], fine.area)]
+    def unexplained(self, fine, blocks):
+        """Pixels of something solid that is not one of these blocks."""
+        return fine.solid(fine.is_block & (self.draw(fine, blocks)[0] > 9000))
+
+    def search(self, group, fine):
+        """Build the scene block by block; keep a few alternatives on the way."""
+        coarse, medium = group.pixels(130), group.pixels(300)
+        scenes = [([], group.area)]
         best = scenes[0]
         for _ in range(MAX_BLOCKS):
             grown = []
-            for blocks, cost in scenes:
-                for block in self.add_block(coarse, medium, blocks):
-                    grown.append(self.polish(fine, blocks + [block]))
+            for blocks, _ in scenes:
+                new = [blocks + [block] for block in self.add_block(coarse, medium, blocks)]
+                grown += [self.polish(medium, scene) for scene in new]
             grown.sort(key=lambda scene: scene[1])
             # Another block must explain a clear part of the image.
-            if not grown or grown[0][1] > best[1] - max(12, 0.06 * fine.area):
+            if not grown or grown[0][1] > best[1] - MIN_GAIN:
                 break
             best, scenes = grown[0], grown[:2]
-            if best[1] < 0.07 * fine.area:
-                break
-        blocks, cost = best
-        for _ in range(2):  # a last, precise adjustment
-            blocks = self.polish(fine, blocks)[0] if blocks else blocks
-        self.last = blocks
-        return self.report(fine, blocks)
+            if self.unexplained(fine, best[0]) < MIN_PIXELS:
+                break  # nothing left that could be a block
+        blocks = best[0]
+        if blocks:  # last, precise adjustments
+            blocks, _ = self.polish(fine, blocks, spread=(4, 4, 4))
+            blocks, _ = self.polish(fine, blocks, spread=(1.5, 1.5, 1.5))
+        return blocks
 
-    def nearby(self, view):
-        rays = view.rays
-        block = rays[view.is_block]
-        u, v = rays[:, 0] / np.linalg.norm(rays, axis=1), rays[:, 2] / np.linalg.norm(rays, axis=1)
-        bu, bv = (block[:, [0, 2]] / np.linalg.norm(block, axis=1)[:, None]).T
-        edge = 0.12
-        return view.crop((u > bu.min() - edge) & (u < bu.max() + edge)
-                         & (v > bv.min() - edge) & (v < bv.max() + edge))
-
-    def draw(self, view, blocks):
+    def draw(self, pixels, blocks):
         """Depth image of a list of (pose, place)."""
-        seen = np.full((1, len(view.rays)), 9999, np.float32)
+        seen = np.full((1, len(pixels.rays)), 9999, np.float32)
         for pose, place in blocks:
-            seen = np.minimum(seen, render(view, pose, [place]))
+            seen = np.minimum(seen, render(pixels, pose, [place]))
         return seen
 
-    def add_block(self, coarse, fine, blocks):
+    def add_block(self, coarse, medium, blocks):
         """The best few new blocks to put next to the ones we already have."""
         others = self.draw(coarse, blocks)
         open_pixels = coarse.is_block & (others[0] > 9000)
-        if open_pixels.sum() < max(4, 0.08 * coarse.area):
+        if open_pixels.sum() * coarse.weight < MIN_GAIN / 2:
             return []
         rays = coarse.rays[open_pixels]
 
@@ -288,66 +360,75 @@ class Recognizer:
             if not spots:
                 return found
             angles = np.arange(0, pose.turn, 22.5)
-            places = np.array([(x * 20, y * 20, a) for x, y in spots for a in angles], np.float32)
-            for start in range(0, len(places), 256):
-                part = places[start:start + 256]
-                cost = mismatch(coarse, np.minimum(others, render(coarse, pose, part)))
+            places = np.array([(x * 20, y * 20, a) for x, y in sorted(spots) for a in angles],
+                              np.float32)
+            for start in range(0, len(places), 128):
+                part = places[start:start + 128]
+                cost = coarse.mismatch(np.minimum(others, render(coarse, pose, part)))
                 for k in np.argsort(cost)[:4]:
                     found.append((cost[k], pose, part[k]))
             return found
 
-        candidates = sum(self.pool.map(search, self.poses), [])
+        candidates = sum(map(search, self.poses), [])
         candidates.sort(key=lambda item: item[0])
 
-        # Refine the best ones, at most 2 per pose.
-        others = self.draw(fine, blocks)
+        # Refine the best ones, at most 3 per pose.
+        others = self.draw(medium, blocks)
         used, chosen = {}, []
         for _, pose, place in candidates:
-            if used.get(id(pose), 0) >= 2:
+            if used.get(id(pose), 0) >= 3:
                 continue
             used[id(pose)] = used.get(id(pose), 0) + 1
             chosen.append((pose, place))
-            if len(chosen) >= 20:
+            if len(chosen) >= 18:
                 break
-        refined = list(self.pool.map(
-            lambda item: self.refine(fine, others, *item, rounds=5, spread=(10, 10, 12)), chosen))
+        refined = [self.refine(medium, others, *item, rounds=5, spread=(10, 10, 12))
+                   for item in chosen]
         refined.sort(key=lambda item: item[0])
         return [(pose, place) for _, pose, place in refined[:3]]
 
-    def refine(self, view, others, pose, place, rounds=6, spread=(8, 8, 10)):
+    def refine(self, pixels, others, pose, place, rounds, spread):
         """Move and turn one block a little until it fits best."""
-        rng = np.random.default_rng(1)  # own generator: threads cannot share one
+        rng = np.random.default_rng(1)  # always the same steps: steady answers
         place, spread = np.array(place, np.float32), np.array(spread, np.float32)
-        best = None
+        # Pixels far from the block do not change: count them only once.
+        everywhere = pixels
+        pixels, keep = pixels.around(pose, place, 2.5 * float(spread[0]) + 5)
+        outside = everywhere.mismatch(others)[0] - pixels.mismatch(others[:, keep])[0]
+
+        others, best = others[:, keep], None
         for _ in range(rounds):
             tries = place + rng.normal(0, 1, (28, 3)).astype(np.float32) * spread
             tries[0] = place
-            cost = mismatch(view, np.minimum(others, render(view, pose, tries)))
+            cost = pixels.mismatch(np.minimum(others, render(pixels, pose, tries)))
             k = int(np.argmin(cost))
-            place, best = tries[k], float(cost[k])
+            place, best = tries[k], float(cost[k] + outside)
             spread = spread * 0.6
         return best, pose, place
 
-    def polish(self, view, blocks):
+    def polish(self, pixels, blocks, spread=(5, 5, 5)):
         """Refine all blocks together, one after the other."""
         blocks, cost = list(blocks), None
         for _ in range(2 if len(blocks) > 1 else 1):
             for i, (pose, place) in enumerate(blocks):
-                others = self.draw(view, blocks[:i] + blocks[i + 1:])
-                cost, pose, place = self.refine(view, others, pose, place, 4, (5, 5, 5))
+                others = self.draw(pixels, blocks[:i] + blocks[i + 1:])
+                cost, pose, place = self.refine(pixels, others, pose, place, 4, spread)
                 blocks[i] = (pose, place)
         return blocks, cost
 
-    def report(self, view, blocks):
+    def report(self, pixels, blocks):
+        """Describe the blocks. 'error' says how badly the visible part fits."""
         result = []
-        whole = self.draw(view, blocks)[0]
-        for i, (pose, place) in enumerate(blocks):
-            alone = render(view, pose, [place])[0]
-            mine = (alone < 9000) & (alone <= whole + 0.01)
-            if mine.sum() < 8:
-                continue
-            one = view.crop(mine)
-            error = float(mismatch(one, alone[mine][None])[0] / mine.sum())
+        alone = [render(pixels, pose, [place])[0] for pose, place in blocks]
+        for (pose, place), seen in zip(blocks, alone):
+            mine = (seen < 9000) & (seen <= np.min(alone, axis=0) + 0.01)
+            error = 1.0
+            if mine.sum() * pixels.weight >= MIN_PIXELS:
+                cost = np.maximum(pixels.cover, 0)
+                wrong = np.minimum(np.abs(seen - pixels.depth), DEPTH_SCALE_MM) * pixels.wrong
+                cost = cost + np.where(pixels.depth > 0, wrong, 0)
+                cost = cost + np.where(pixels.near & (seen > 230), 0.5, 0)
+                error = float(cost[mine].mean())
             result.append({"shape": pose.shape, "pose": pose.name, "flat": pose.flat,
                            "cells": pose.cells, "x": float(place[0]), "y": float(place[1]),
                            "angle": float(place[2] % pose.turn), "error": error,

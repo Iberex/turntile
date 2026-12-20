@@ -27,7 +27,7 @@
   #shapes { display:flex; flex-wrap:wrap; gap:6px; }
   #shapes button { width:40px; padding:8px 0; font-weight:600; }
   #shapes button[aria-pressed=true] { background:var(--ink); border-color:var(--ink); color:#fff; }
-  #sensor { width:100%; border-radius:8px; background:#000; display:block; }
+  #sensor { width:100%; border-radius:8px; background:#000; display:block; image-rendering:pixelated; }
   p { margin:8px 0 0; color:var(--soft); font-size:14px; }
   @media (max-width:800px) { body { grid-template-columns:1fr; grid-template-rows:58vh auto; height:auto; }
     aside { border-left:0; border-top:1px solid var(--line); } }
@@ -42,7 +42,7 @@
     <p>Haal eerst alle blokjes weg. Doe dit opnieuw als de camera verschoven is.</p></section>
   <section><h2>Welke vormen gebruik je?</h2><div id="shapes"></div>
     <p>Zet alleen aan wat je echt hebt: dan is hij sneller en zekerder.</p></section>
-  <section><h2>Wat de sensor ziet</h2><img id="sensor" alt="Hoogtebeeld van de dieptesensor"></section>
+  <section><h2>Wat de sensor ziet</h2><img id="sensor" alt="Hoogtebeeld van de dieptesensor"><p id="speed"></p></section>
 </aside>
 
 <script>
@@ -139,14 +139,15 @@ function show() {
   for (const b of shapes.children) b.setAttribute("aria-pressed", state.shapes.includes(b.textContent));
   draw();
 }
-let last = "", tick = 0;
+let last = "", connected = false;
 async function poll() {
   try {
     const text = await (await fetch("/state", {cache:"no-store"})).text();
     if (text !== last) { last = text; state = JSON.parse(text); show(); }
-    if (tick++ % 3 === 0) document.getElementById("sensor").src = "/sensor.jpg?" + tick;
-  } catch { last = ""; document.getElementById("status").textContent = "Geen verbinding: start de demo opnieuw"; }
-  setTimeout(poll, 200);
+    document.getElementById("speed").textContent = await (await fetch("/speed", {cache:"no-store"})).text();
+    if (!connected) { connected = true; document.getElementById("sensor").src = "/sensor?" + Date.now(); }  // live stream
+  } catch { last = ""; connected = false; document.getElementById("status").textContent = "Geen verbinding: start de demo opnieuw"; }
+  setTimeout(poll, connected ? 100 : 500);
 }
 if (gl) setup(); else document.getElementById("hint").textContent = "Deze browser kan geen 3D tonen; de lijst rechts werkt wel";
 poll();
