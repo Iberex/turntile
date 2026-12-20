@@ -7,3 +7,6 @@ Log/
 
 # Calibration of the table: belongs to this camera position
 background.npz
+
+# Test recordings: the repository is public
+testbeelden/
