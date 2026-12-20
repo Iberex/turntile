@@ -1,0 +1,9 @@
+# Big or only valid on one computer
+venv/
+OrbbecViewer/
+__pycache__/
+Log/
+*.log
+
+# Calibration of the table: belongs to this camera position
+background.npz

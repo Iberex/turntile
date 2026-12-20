@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tetris-blokjes live</title>
+<style>
+  :root { --ink:#23211f; --soft:#77706a; --line:#ddd6cd; --paper:#f4efe7; --card:#fffdf9; --go:#2f7d4f; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:16px/1.45 "Segoe UI",system-ui,sans-serif; color:var(--ink); background:var(--paper);
+         height:100vh; display:grid; grid-template-columns:1fr 330px; }
+  #stage { position:relative; min-width:0; min-height:0; }
+  canvas { width:100%; height:100%; display:block; cursor:grab; touch-action:none; }
+  #status { position:absolute; left:20px; top:18px; font-size:22px; font-weight:600; max-width:75%; }
+  #hint { position:absolute; left:20px; bottom:14px; color:var(--soft); font-size:14px; }
+  aside { background:var(--card); border-left:1px solid var(--line); padding:20px; overflow:auto;
+          display:flex; flex-direction:column; gap:22px; }
+  h2 { font-size:15px; margin:0 0 8px; }
+  ul { list-style:none; margin:0; padding:0; }
+  li { display:flex; gap:12px; align-items:center; padding:10px 0; border-bottom:1px solid var(--line); }
+  li b { font-size:28px; width:34px; text-align:center; }
+  li span { display:block; } small { color:var(--soft); }
+  button { font:inherit; border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:8px;
+           padding:10px 14px; cursor:pointer; }
+  button:focus-visible { outline:3px solid #8fc3a5; outline-offset:2px; }
+  .main { background:var(--go); border-color:var(--go); color:#fff; width:100%; font-weight:600; }
+  #shapes { display:flex; flex-wrap:wrap; gap:6px; }
+  #shapes button { width:40px; padding:8px 0; font-weight:600; }
+  #shapes button[aria-pressed=true] { background:var(--ink); border-color:var(--ink); color:#fff; }
+  #sensor { width:100%; border-radius:8px; background:#000; display:block; }
+  p { margin:8px 0 0; color:var(--soft); font-size:14px; }
+  @media (max-width:800px) { body { grid-template-columns:1fr; grid-template-rows:58vh auto; height:auto; }
+    aside { border-left:0; border-top:1px solid var(--line); } }
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="view"></canvas><div id="status" role="status">Verbinden…</div>
+  <div id="hint">Sleep om rond te kijken, scroll om te zoomen</div></div>
+<aside>
+  <section><h2>Dit ligt er nu</h2><ul id="list"></ul></section>
+  <section><button class="main" id="empty">Lege tafel opslaan</button>
+    <p>Haal eerst alle blokjes weg. Doe dit opnieuw als de camera verschoven is.</p></section>
+  <section><h2>Welke vormen gebruik je?</h2><div id="shapes"></div>
+    <p>Zet alleen aan wat je echt hebt: dan is hij sneller en zekerder.</p></section>
+  <section><h2>Wat de sensor ziet</h2><img id="sensor" alt="Hoogtebeeld van de dieptesensor"></section>
+</aside>
+
+<script>
+// ---------- 3D drawing with WebGL: nothing to download ----------
+const canvas = document.getElementById("view"), gl = canvas.getContext("webgl", {antialias:true});
+const COLORS = {I:[.20,.68,.78], O:[.95,.76,.20], T:[.62,.40,.75], L:[.93,.55,.20],
+                J:[.28,.45,.80], S:[.36,.70,.35], Z:[.85,.33,.30]};
+let program, buffer, state = {blocks:[]}, view = {turn:0, tilt:.8, zoom:470};
+
+function setup() {
+  const shader = (type, code) => { const s = gl.createShader(type); gl.shaderSource(s, code); gl.compileShader(s); return s; };
+  program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, `attribute vec3 p,c; uniform mat4 m; varying vec3 v;
+    void main(){ v=c; gl_Position=m*vec4(p,1.); }`));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `precision mediump float; varying vec3 v;
+    void main(){ gl_FragColor=vec4(v,1.); }`));
+  gl.linkProgram(program); gl.useProgram(program);
+  buffer = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  ["p","c"].forEach((name, i) => { const a = gl.getAttribLocation(program, name);
+    gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 3, gl.FLOAT, false, 24, i*12); });
+  gl.enable(gl.DEPTH_TEST);
+}
+// A box with 6 shaded sides. "place" turns a point of the block into table mm.
+function box(out, x0,x1,y0,y1,z0,z1, color, place) {
+  const P = (i) => place(i&1?x1:x0, i&2?y1:y0, i&4?z1:z0);
+  [[4,5,7,6,1],[0,1,3,2,.4],[0,1,5,4,.82],[2,3,7,6,.6],[0,2,6,4,.7],[1,3,7,5,.74]].forEach(([a,b,c,d,light]) => {
+    for (const i of [a,b,c,a,c,d]) out.push(...P(i), ...color.map(v => v*light)); });
+}
+function scene() {
+  const out = [], flat = (x,y,z) => [x,y,z];
+  box(out, -170,170,30,290,-8,0, [.83,.79,.74], flat);               // the table
+  for (let x=-150; x<=150; x+=50) box(out, x-.4,x+.4,30,290,0,.3, [.74,.70,.65], flat);
+  for (let y=50; y<=290; y+=50) box(out, -170,170,y-.4,y+.4,0,.3, [.74,.70,.65], flat);
+  box(out, -57,57,-12,24,-8,4, [.35,.35,.37], flat);                 // the camera (drawn low, to see the blocks)
+  for (const b of state.blocks) {
+    const U = state.unit, T = state.thick, g = .7, a = b.angle*Math.PI/180, c = Math.cos(a), s = Math.sin(a);
+    const w = Math.max(...b.cells.map(k=>k[0]))+1, h = Math.max(...b.cells.map(k=>k[1]))+1;
+    const place = (x,y,z) => [b.x+c*x-s*y, b.y+s*x+c*y, z];
+    for (const [i,j] of b.cells) {
+      const x0 = (i-w/2)*U+g, x1 = (i+1-w/2)*U-g;
+      if (b.flat) box(out, x0,x1,(j-h/2)*U+g,(j+1-h/2)*U-g,.5,T, COLORS[b.shape], place);
+      else box(out, x0,x1,-T/2,T/2,j*U+g,(j+1)*U-g, COLORS[b.shape], place);
+    }
+  }
+  return new Float32Array(out);
+}
+function matrix(aspect) {
+  const t = view.turn, p = view.tilt, r = view.zoom, centre = [0,140,20];
+  const f = [-Math.sin(t)*Math.cos(p), Math.cos(t)*Math.cos(p), -Math.sin(p)];   // looking direction
+  const right = [Math.cos(t), Math.sin(t), 0];
+  const up = [right[1]*f[2]-right[2]*f[1], right[2]*f[0]-right[0]*f[2], right[0]*f[1]-right[1]*f[0]];
+  const eye = centre.map((v,i) => v - f[i]*r), dot = (a,b) => a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+  const k = 2*Math.min(1, aspect/1.1), n = 20, q = 4000, A = (q+n)/(q-n), B = -2*q*n/(q-n), m = [];
+  for (let i=0;i<3;i++) m.push(right[i]*k/aspect, up[i]*k, f[i]*A, f[i]);
+  m.push(-dot(right,eye)*k/aspect, -dot(up,eye)*k, -dot(f,eye)*A+B, -dot(f,eye));
+  return new Float32Array(m);
+}
+function draw() {
+  if (!gl) return;
+  const ratio = window.devicePixelRatio||1, w = canvas.clientWidth*ratio|0, h = canvas.clientHeight*ratio|0;
+  if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
+  gl.viewport(0,0,w,h); gl.clearColor(.957,.937,.906,1); gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const data = scene(); gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+  gl.uniformMatrix4fv(gl.getUniformLocation(program,"m"), false, matrix(w/h));
+  gl.drawArrays(gl.TRIANGLES, 0, data.length/6);
+}
+let drag = null;
+canvas.onpointerdown = e => { drag=[e.clientX,e.clientY]; canvas.setPointerCapture(e.pointerId); };
+canvas.onpointerup = canvas.onpointercancel = () => drag=null;
+canvas.onpointermove = e => { if (!drag) return; view.turn -= (e.clientX-drag[0])*.007;
+  view.tilt = Math.min(1.5, Math.max(.1, view.tilt+(e.clientY-drag[1])*.007)); drag=[e.clientX,e.clientY]; draw(); };
+canvas.addEventListener("wheel", e => { e.preventDefault();
+  view.zoom = Math.min(1500, Math.max(250, view.zoom*Math.exp(e.deltaY*.001))); draw(); }, {passive:false});
+window.onresize = draw;
+
+// ---------- Data from the camera program ----------
+const POSE = {flat:"ligt plat", upright:"staat recht", "on its side":"ligt op zijn zij"};
+const send = (path) => fetch(path, {method:"POST"}).catch(() => {});
+document.getElementById("empty").onclick = () => send("/empty");
+const shapes = document.getElementById("shapes");
+for (const name of "IOTLJSZ") { const b = document.createElement("button"); b.textContent = name;
+  b.setAttribute("aria-pressed","false"); shapes.append(b);
+  b.onclick = () => { const on = new Set(state.shapes); on.has(name) ? on.delete(name) : on.add(name);
+    if (on.size) send("/shapes?"+[...on].join("")); }; }
+
+function show() {
+  document.getElementById("status").textContent = state.message;
+  const list = document.getElementById("list"); list.replaceChildren();
+  for (const b of state.blocks) { const li = document.createElement("li"), n = document.createElement("b"), d = document.createElement("div");
+    const p = document.createElement("span"), s = document.createElement("small");
+    n.textContent = b.shape; n.style.color = `rgb(${COLORS[b.shape].map(v=>v*215|0)})`;
+    p.textContent = POSE[b.pose]; s.textContent = `${Math.round(b.angle)}° gedraaid`; d.append(p,s); li.append(n,d); list.append(li); }
+  if (!state.blocks.length) { const li = document.createElement("li"); li.textContent = "Nog geen blokje"; list.append(li); }
+  for (const b of shapes.children) b.setAttribute("aria-pressed", state.shapes.includes(b.textContent));
+  draw();
+}
+let last = "", tick = 0;
+async function poll() {
+  try {
+    const text = await (await fetch("/state", {cache:"no-store"})).text();
+    if (text !== last) { last = text; state = JSON.parse(text); show(); }
+    if (tick++ % 3 === 0) document.getElementById("sensor").src = "/sensor.jpg?" + tick;
+  } catch { last = ""; document.getElementById("status").textContent = "Geen verbinding: start de demo opnieuw"; }
+  setTimeout(poll, 200);
+}
+if (gl) setup(); else document.getElementById("hint").textContent = "Deze browser kan geen 3D tonen; de lijst rechts werkt wel";
+poll();
+</script>
+</body>
+</html>
